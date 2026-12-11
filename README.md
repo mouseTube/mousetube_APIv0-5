@@ -153,9 +153,8 @@ enroll again. If you are locked out, remove the key and recreate the container t
 ## USV detections
 
 Some recordings are published on Zenodo with the results of USV detectors (USVSEG, DeepSqueak...).
-The API can serve them (`usv_detections` of a file, then `/api/file/<id>/usv/<tool>/` for the
-calls); the pages of the site do not show them yet. After the first deployment, and whenever
-results are added:
+The page of a recording and the list of vocalizations show them. After the first deployment, and
+whenever results are added:
 
 ```bash
 docker compose up -d --build web
