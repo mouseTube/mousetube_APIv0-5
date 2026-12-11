@@ -139,6 +139,33 @@ docker image prune -a
 **⚠️ Warning:** `docker image prune -a` will remove **all** images not currently used by any container. Use it only if you're sure you don't need them anymore.
 
 
+## Two-factor sign-in of /admin/
+
+1. Put a long random `ADMIN_OTP_KEY` in `.env` (`openssl rand -hex 32`), then recreate the API
+   container: `docker compose up -d --force-recreate web` (a plain `restart` keeps the old values).
+2. For each administrator: `docker compose exec web python manage.py admin_otp <username>`,
+   and type the key in an authenticator app (Aegis, Google Authenticator...).
+3. Sign in to `/admin/` with the password and the 6-digit code.
+
+Without the key, the sign-in asks for the password only. Changing the key asks everybody to
+enroll again. If you are locked out, remove the key and recreate the container the same way.
+
+## USV detections
+
+Some recordings are published on Zenodo with the results of USV detectors (USVSEG, DeepSqueak...).
+The API can serve them (`usv_detections` of a file, then `/api/file/<id>/usv/<tool>/` for the
+calls); the pages of the site do not show them yet. After the first deployment, and whenever
+results are added:
+
+```bash
+docker compose up -d --build web
+docker compose exec web python manage.py import_usv
+```
+
+It reads only the result tables of each Zenodo record, not the sounds (several minutes: Zenodo
+limits the requests), and writes them in `media/usv/`. The database is not changed. `--dry-run`
+shows what would be found.
+
 ## Check out mouseTube's publications:
 
 - Torquet N., de Chaumont F., Faure P., Bourgeron T., Ey E. mouseTube – a database to collaboratively unravel mouse ultrasonic communication [version 1; peer review: 2 approved]. F1000Research 2016, 5:2332 ([F1000Research Link](https://doi.org/10.12688/f1000research.9439.1)) (2016).

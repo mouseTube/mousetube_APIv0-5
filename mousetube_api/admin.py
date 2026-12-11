@@ -1,5 +1,6 @@
 from django.contrib import admin
 
+from .admin_otp import OTPAuthenticationForm
 from .models import (
     Dataset,
     Experiment,
@@ -152,3 +153,5 @@ admin.site.register(Software, SoftwareAdmin)
 admin.site.register(Reference, ReferenceAdmin)
 admin.site.register(Dataset, DatasetAdmin)
 admin.site.register(Species, SpeciesAdmin)
+
+admin.site.login_form = OTPAuthenticationForm

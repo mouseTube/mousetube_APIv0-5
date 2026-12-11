@@ -92,7 +92,8 @@ if [ "$(echo "$DEBUG" | tr '[:upper:]' '[:lower:]')" = "false" ]; then
     python3 manage.py collectstatic --noinput
 
     echo "🚀 Starting Gunicorn server..."
-    exec gunicorn mousetube_api.asgi:application --bind 0.0.0.0:8000 --timeout 420 -k uvicorn.workers.UvicornWorker
+    # WSGI: the zips are streamed by a thread each. One worker: it counts the running zips itself
+    exec gunicorn mousetube_api.wsgi:application --bind 0.0.0.0:8000 --timeout 420 -k gthread --workers 1 --threads 16 --limit-request-line 8190 --no-control-socket
 else
     echo "⚙️ Starting development server..."
     exec python3 manage.py runserver 0.0.0.0:8000

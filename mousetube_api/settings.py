@@ -64,11 +64,12 @@ CSRF_TRUSTED_ORIGINS = env.list(
     ],
 )
 CORS_ALLOW_CREDENTIALS = True
-X_FRAME_OPTIONS = "ALLOW-FROM http://127.0.0.1:8001"
+X_FRAME_OPTIONS = "DENY"  # "ALLOW-FROM" is obsolete and ignored by browsers
 
 SECURE_SSL_REDIRECT = not DEBUG
 SESSION_COOKIE_SECURE = not DEBUG
 CSRF_COOKIE_SECURE = not DEBUG
+SECURE_HSTS_SECONDS = 0 if DEBUG else env.int("SECURE_HSTS_SECONDS", default=31536000)
 
 USE_X_FORWARDED_HOST = env.bool("USE_X_FORWARDED_HOST", default=False)
 SECURE_PROXY_SSL_HEADER = env.tuple(
@@ -88,7 +89,6 @@ INSTALLED_APPS = [
     "rest_framework",
     "rest_framework.authtoken",
     "corsheaders",
-    "djoser",
     "drf_spectacular",
 ]
 
@@ -201,6 +201,13 @@ REST_FRAMEWORK = {
         "rest_framework.permissions.AllowAny",
     ],
 }
+
+# zips of Zenodo files (people signed in to /admin/ only)
+ZIP_MAX_FILES = env.int("DATASET_ZIP_MAX_FILES", default=500)
+ZIP_MAX_BYTES = env.int("DATASET_ZIP_MAX_BYTES", default=20 * 1024**3)
+
+# second factor of the /admin/ sign-in, off while empty (see admin_otp.py)
+ADMIN_OTP_KEY = env("ADMIN_OTP_KEY", default="")
 
 # To upload
 MEDIA_URL = "/media/"
