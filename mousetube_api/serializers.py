@@ -23,12 +23,29 @@ from mousetube_api.models import (
     Subject,
     User,
 )
+from mousetube_api.utils import usv_store
 
 
 class UserSerializer(serializers.ModelSerializer):
+    """What is public of a person: no e-mail, no address."""
+
     class Meta:
         model = User
-        fields = "__all__"
+        fields = (
+            "id",
+            "name_user",
+            "first_name_user",
+            "unit_user",
+            "institution_user",
+            "country_user",
+        )
+
+
+class ContactSerializer(UserSerializer):
+    """The contacts of a software: the site shows their e-mail."""
+
+    class Meta(UserSerializer.Meta):
+        fields = UserSerializer.Meta.fields + ("email_user",)
 
 
 class SpeciesSerializer(serializers.ModelSerializer):
@@ -72,10 +89,15 @@ class FileSerializer(serializers.ModelSerializer):
     experiment = ExperimentSerializer(read_only=True)
     subject = SubjectSerializer(read_only=True)
     species = SpeciesSerializer(read_only=True)
+    usv_detections = serializers.SerializerMethodField()
 
     class Meta:
         model = File
         fields = "__all__"
+
+    def get_usv_detections(self, obj) -> list:
+        """What the detectors found, without the calls (read on demand)."""
+        return usv_store.detections(obj.pk)
 
 
 class ReferenceSerializer(serializers.ModelSerializer):
@@ -85,7 +107,7 @@ class ReferenceSerializer(serializers.ModelSerializer):
 
 
 class SoftwareSerializer(serializers.ModelSerializer):
-    users = UserSerializer(many=True, read_only=True)
+    users = ContactSerializer(many=True, read_only=True)
     references = ReferenceSerializer(many=True, read_only=True)
 
     class Meta:
@@ -100,7 +122,11 @@ class PageViewSerializer(serializers.ModelSerializer):
 
 
 class TrackPageSerializer(serializers.Serializer):
-    path = serializers.CharField(max_length=255)
+    # only the pages of the site: anything else would fill the table
+    path = serializers.RegexField(
+        r"^/((vocalizations|team|hardware|vocalization/\d{1,9}|(software|dataset)(/\d{1,6})?)/?)?$",
+        max_length=255,
+    )
 
 
 class DatasetSerializer(serializers.ModelSerializer):

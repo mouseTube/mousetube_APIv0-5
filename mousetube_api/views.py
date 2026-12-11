@@ -8,16 +8,20 @@
 # Code under GPL v3.0 licence
 
 import os
+import threading
 
 from django.conf import settings
 from django.core.cache import cache
 from django.core.management import call_command
 from django.db.models import F, Q
-from django.shortcuts import render
+from django.http import Http404, StreamingHttpResponse
+from django.shortcuts import get_object_or_404, render
 from django.utils.timezone import now
 from drf_spectacular.utils import OpenApiParameter, extend_schema
 from rest_framework import status
+from rest_framework.authentication import SessionAuthentication
 from rest_framework.pagination import PageNumberPagination
+from rest_framework.permissions import IsAdminUser
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
@@ -30,7 +34,6 @@ from .models import (
     Software,
     Strain,
     Subject,
-    User,
 )
 from .serializers import (
     DatasetSerializer,
@@ -42,7 +45,17 @@ from .serializers import (
     StrainSerializer,
     SubjectSerializer,
     TrackPageSerializer,
-    UserSerializer,
+)
+from .utils import usv, usv_store
+from .utils.zenodo_files import (
+    ZenodoBusy,
+    ZenodoUnavailable,
+    file_url,
+    iter_zip,
+    match_name,
+    name_in,
+    record_files,
+    record_of,
 )
 
 
@@ -50,15 +63,6 @@ class FilePagination(PageNumberPagination):
     page_size = 5
     page_size_query_param = "page_size"
     max_page_size = 100
-
-
-class UserAPIView(APIView):
-    serializer_class = UserSerializer
-
-    def get(self, *arg, **kwargs):
-        user = User.objects.all()
-        serializer = self.serializer_class(user, many=True)
-        return Response(serializer.data)
 
 
 class StrainAPIView(APIView):
@@ -146,10 +150,8 @@ class FileAPIView(APIView):
             user_fields = [
                 "name_user",
                 "first_name_user",
-                "email_user",
                 "unit_user",
                 "institution_user",
-                "address_user",
                 "country_user",
             ]
 
@@ -214,6 +216,11 @@ class FileAPIView(APIView):
                 | species_query
             )
 
+        for param, field in (("species", "species__name"), ("sex", "subject__sex")):
+            values = [x for x in request.GET.get(param, "").split(",") if x]
+            if values:
+                files = files.filter(**{f"{field}__in": values})
+
         ALLOWED_FILTERS = ["is_valid_link"]
 
         # Apply filters
@@ -233,7 +240,26 @@ class FileAPIView(APIView):
         return paginator.get_paginated_response(serializer.data)
 
 
+class FileFiltersAPIView(APIView):
+    """The values the list of files can be filtered with."""
+
+    @extend_schema(responses=dict)
+    def get(self, request):
+        def values(field):
+            found = File.objects.values_list(field, flat=True).distinct()
+            return sorted(value for value in found if value)
+
+        return Response(
+            {"species": values("species__name"), "sex": values("subject__sex")}
+        )
+
+
 class FileDetailAPIView(APIView):
+    serializer_class = FileSerializer
+
+    def get(self, request, pk):
+        return Response(self.serializer_class(get_object_or_404(File, pk=pk)).data)
+
     @extend_schema(exclude=True)
     def patch(self, request, *args, **kwargs):
         try:
@@ -300,7 +326,6 @@ class SoftwareAPIView(APIView):
                 "email_user",
                 "unit_user",
                 "institution_user",
-                "address_user",
                 "country_user",
             ]
 
@@ -388,31 +413,215 @@ class DatasetAPIView(APIView):
             OpenApiParameter(
                 name="search", description="text search", required=False, type=str
             ),
-            OpenApiParameter(
-                name="filter", description="filter", required=False, type=str
-            ),
         ]
     )
     def get(self, request, *args, **kwargs):
         search_query = request.GET.get("search", "")
-        filter_query = request.GET.get("filter", "")
-        dataset = Dataset.objects.all()
+        datasets = Dataset.objects.all()
 
         if search_query:
-            dataset_fields = ["name", "species", "description"]
+            query = Q()
+            for field in ["name", "description", "species__name", "files__name"]:
+                query |= Q(**{f"{field}__icontains": search_query})
+            datasets = datasets.filter(query).distinct()
 
-            # Build Q objects
-            dataset_query = Q()
-            for field in dataset_fields:
-                dataset_query |= Q(**{f"{field}__icontains": search_query})
-
-        ALLOWED_FILTERS = ["name", "species", "description"]
-
-        if filter_query and filter_query in ALLOWED_FILTERS:
-            dataset = dataset.filter(type=filter_query)
-
-        datasets = dataset.order_by("name")
+        datasets = datasets.order_by("name", "id")
         paginator = FilePagination()
         paginated_datasets = paginator.paginate_queryset(datasets, request)
         serializer = self.serializer_class(paginated_datasets, many=True)
         return paginator.get_paginated_response(serializer.data)
+
+
+class DatasetDetailAPIView(APIView):
+    serializer_class = DatasetSerializer
+
+    def get(self, request, pk):
+        return Response(self.serializer_class(get_object_or_404(Dataset, pk=pk)).data)
+
+
+class DatasetMetadataAPIView(APIView):
+    @extend_schema(responses=dict)
+    def get(self, request, pk):
+        return Response(get_object_or_404(Dataset, pk=pk).metadata)
+
+
+class SoftwareDetailAPIView(APIView):
+    serializer_class = SoftwareSerializer
+
+    def get(self, request, pk):
+        return Response(self.serializer_class(get_object_or_404(Software, pk=pk)).data)
+
+
+# ----------------------------
+# Zenodo files
+# ----------------------------
+def _zenodo_error(error):
+    if isinstance(error, ZenodoBusy):
+        return Response(
+            {"detail": "Too many requests to Zenodo, try again in a minute."},
+            status=status.HTTP_429_TOO_MANY_REQUESTS,
+            headers={"Retry-After": "60"},
+        )
+    return Response(
+        {"detail": "Zenodo does not answer."}, status=status.HTTP_502_BAD_GATEWAY
+    )
+
+
+class FileZenodoFilesAPIView(APIView):
+    """The files of the Zenodo record of a file: public, as on Zenodo."""
+
+    @extend_schema(exclude=True)
+    def get(self, request, pk):
+        record = record_of(get_object_or_404(File, pk=pk).link)
+        if not record:
+            raise Http404
+        try:
+            files = record_files(*record)
+        except (ZenodoBusy, ZenodoUnavailable) as error:
+            return _zenodo_error(error)
+        return Response(
+            {"record": f"https://{record[0]}/records/{record[1]}", "files": files}
+        )
+
+
+class FileUsvAPIView(APIView):
+    """The calls a detector found in a file, read when someone opens them."""
+
+    @extend_schema(exclude=True)
+    def get(self, request, pk, tool):
+        get_object_or_404(File, pk=pk)
+        calls = usv_store.calls(pk, tool) if tool in usv.TOOLS else None
+        if calls is None:
+            raise Http404
+        return Response({"calls": calls})
+
+
+# shortcut: counted per process (gunicorn runs one worker), a shared cache if it gets more
+ZIP_PLACES = threading.BoundedSemaphore(2)
+
+
+class _ZipResponse(StreamingHttpResponse):
+    """Django closes a response when it is done with it, read or not (a visitor who leaves
+    before the first byte): the place is given back there."""
+
+    def __init__(self, chunks, **kwargs):
+        super().__init__(chunks, **kwargs)
+        self._held = True
+
+    def close(self):
+        try:
+            super().close()
+        finally:
+            if self._held:
+                self._held = False
+                ZIP_PLACES.release()
+
+
+class _StaffZipView(APIView):
+    """A zip of Zenodo files, made while it is sent (nothing written on the server), for who is
+    signed in to /admin/ only. A subclass says what it holds (`plan`)."""
+
+    authentication_classes = (SessionAuthentication,)
+    permission_classes = (IsAdminUser,)
+
+    def plan(self, pk, scope):
+        """((name in the zip, address, size or None)), name of the zip."""
+        raise NotImplementedError
+
+    @extend_schema(exclude=True)
+    def get(self, request, pk):
+        try:
+            entries, name = self.plan(pk, request.query_params.get("scope", "all"))
+        except (ZenodoBusy, ZenodoUnavailable) as error:
+            return _zenodo_error(error)
+        if not entries:
+            raise Http404
+        known = sum(size or 0 for _, _, size in entries)
+        if len(entries) > settings.ZIP_MAX_FILES or known > settings.ZIP_MAX_BYTES:
+            return Response(
+                {"detail": "Too big to download in one go: take the files one by one."},
+                status=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            )
+        if not ZIP_PLACES.acquire(blocking=False):
+            return Response(
+                {"detail": "Two downloads are already running, try again later."},
+                status=status.HTTP_429_TOO_MANY_REQUESTS,
+                headers={"Retry-After": "120"},
+            )
+        response = _ZipResponse(
+            iter_zip(entries, settings.ZIP_MAX_BYTES), content_type="application/zip"
+        )
+        response["Content-Disposition"] = f'attachment; filename="{name}.zip"'
+        response["Cache-Control"] = "no-store"
+        # nginx would keep the answer in a file on the disk of the server
+        response["X-Accel-Buffering"] = "no"
+        return response
+
+
+def _record_entries(files):
+    """Every file of the Zenodo record of each row, one folder per record."""
+    records = {}
+    for file in files:
+        record = record_of(file.link)
+        if record:  # the first file of a record names its folder
+            records.setdefault(record, file)
+    entries, folders = [], set()
+    for record, file in records.items():
+        folder = os.path.splitext(file.name or "")[0] or f"record_{record[1]}"
+        if folder in folders:
+            folder = f"{folder}_{record[1]}"
+        folders.add(folder)
+        entries += [
+            (f"{folder}/{item['name']}", item["url"], item["size"])
+            for item in record_files(*record)
+        ]
+    return entries
+
+
+def _sound_entries(files):
+    """The file of each row that Zenodo holds. A link to the whole record does not say which
+    file it is: the name is then read in the record."""
+    entries, names = [], set()
+    for file in files:
+        record = record_of(file.link)
+        if not record:
+            continue
+        size = None
+        if "/files/" in file.link:
+            name = name_in(file.link, file.name)
+        else:
+            listed = {item["name"]: item["size"] for item in record_files(*record)}
+            name = match_name(list(listed), file.name)
+            if name is None:
+                continue
+            size = listed[name]
+        arcname = file.name or name
+        if arcname in names:
+            arcname = f"{file.pk}_{arcname}"
+        names.add(arcname)
+        entries.append((arcname, file_url(*record, name), size))
+    return entries
+
+
+class DatasetDownloadView(_StaffZipView):
+    """?scope=sound: the recordings only; ?scope=all: every file of their Zenodo records."""
+
+    def plan(self, pk, scope):
+        files = get_object_or_404(Dataset, pk=pk).files.order_by("name", "id")
+        build = _sound_entries if scope == "sound" else _record_entries
+        return build(files), f"dataset_{pk}"
+
+
+class FileRecordDownloadView(_StaffZipView):
+    def plan(self, pk, scope):
+        return _record_entries([get_object_or_404(File, pk=pk)]), f"record_{pk}"
+
+
+class StaffAPIView(APIView):
+    """Tells the site whether to show the download buttons."""
+
+    authentication_classes = (SessionAuthentication,)
+
+    @extend_schema(exclude=True)
+    def get(self, request):
+        return Response({"staff": request.user.is_staff})

@@ -3,11 +3,37 @@
 # Running behind HAProxy (SSL handled upstream)
 # ======================================
 
+# the address of the visitor: the last of X-Forwarded-For (added by the proxy in front)
+map $http_x_forwarded_for $visitor {
+    default $remote_addr;
+    "~(?<last>[^, ]+)$" $last;
+}
+# only these requests are counted (an empty key is not limited)
+map "$request_method:$uri" $limited_login {
+    default "";
+    "~^POST:/admin/login/" $visitor;
+}
+map "$request_method:$uri" $limited_write {
+    default "";
+    "~^POST:/api/track-page/" $visitor;
+    "~^PATCH:/api/file/" $visitor;
+}
+limit_req_zone $limited_login zone=login:5m rate=10r/m;
+limit_req_zone $limited_write zone=write:5m rate=120r/m;
+
 server {
     # Listen only on HTTP (HAProxy terminates HTTPS)
     listen 80;
     server_name ${DOMAIN};
     client_max_body_size 10M;
+
+    limit_req zone=login burst=5 nodelay;
+    limit_req zone=write burst=60 nodelay;
+    limit_req_status 429;
+
+    server_tokens off;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
 
     proxy_buffer_size       128k;
     proxy_buffers           4 256k;
@@ -27,6 +53,8 @@ server {
 
     # Django REST API
     location /api/ {
+        proxy_read_timeout 420s;
+        proxy_send_timeout 420s;
         proxy_pass http://web:8000;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
@@ -54,6 +82,8 @@ server {
         access_log off;
         expires 30d;
         add_header Cache-Control "public";
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Content-Security-Policy "default-src 'none'; sandbox" always;
     }
 
     # Django Swagger
